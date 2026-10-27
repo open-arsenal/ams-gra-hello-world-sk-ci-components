@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# hwsk-manifest-create
+# Creates and pushes multi-architecture container manifests for commit SHA and ref slug.
+# ==============================================================================
+
+show_help() {
+  cat <<'EOF'
+Usage: hwsk-manifest-create [OPTIONS]
+
+Options:
+  -i, --image <IMAGE_BASE>    Base image repository (e.g. registry.gitlab.com/group/proj)
+  -s, --sha <SHORT_SHA>       Commit short SHA tag
+  -r, --ref <REF_SLUG>        Branch/ref slug tag (optional)
+  -a, --archs <ARCHS>         Architectures (space-separated, default: "amd64 arm64")
+  -n, --name <SUB_NAME>       Optional image sub-name (e.g. "builder" -> "${IMAGE_BASE}/builder")
+  --attempts <NUM>            Maximum outer retry attempts (default: 5)
+  --delay <SECONDS>           Base delay in seconds between retries (default: 5)
+  -h, --help                  Show this help message
+
+Environment:
+  BUILDAH_BIN                 Binary to execute (default: buildah)
+  MAX_ATTEMPTS                Maximum outer retry attempts (default: 5)
+  BASE_DELAY                  Base delay in seconds between retries (default: 5)
+EOF
+}
+
+IMAGE_BASE=""
+SHORT_SHA=""
+REF_SLUG=""
+ARCHS="amd64 arm64"
+SUB_NAME=""
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
+BASE_DELAY="${BASE_DELAY:-5}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i | --image)
+      IMAGE_BASE="$2"
+      shift 2
+      ;;
+    -s | --sha)
+      SHORT_SHA="$2"
+      shift 2
+      ;;
+    -r | --ref)
+      REF_SLUG="$2"
+      shift 2
+      ;;
+    -a | --archs)
+      ARCHS="$2"
+      shift 2
+      ;;
+    -n | --name)
+      SUB_NAME="$2"
+      shift 2
+      ;;
+    --attempts)
+      MAX_ATTEMPTS="$2"
+      shift 2
+      ;;
+    --delay)
+      BASE_DELAY="$2"
+      shift 2
+      ;;
+    -h | --help)
+      show_help
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: Unknown option: $1" >&2
+      show_help >&2
+      exit 1
+      ;;
+    *)
+      echo "ERROR: Unexpected argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z $IMAGE_BASE || -z $SHORT_SHA ]]; then
+  echo "ERROR: Both --image and --sha are required." >&2
+  show_help >&2
+  exit 1
+fi
+
+BUILDAH="${BUILDAH_BIN:-buildah}"
+
+IMAGE_TARGET="$IMAGE_BASE"
+if [[ -n $SUB_NAME ]]; then
+  IMAGE_TARGET="${IMAGE_BASE}/${SUB_NAME}"
+fi
+
+add_slice_with_retry() {
+  local manifest="$1"
+  local slice="$2"
+  local attempt
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    echo "Adding slice ${slice} to ${manifest} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+    if "$BUILDAH" manifest add "$manifest" "$slice"; then
+      return 0
+    fi
+
+    if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+      echo "ERROR: Failed to add slice ${slice} to ${manifest} after ${MAX_ATTEMPTS} attempts." >&2
+      exit 1
+    fi
+
+    local sleep_time=$((BASE_DELAY * attempt))
+    echo "Manifest add failed; backing off for ${sleep_time}s..."
+    sleep "${sleep_time}"
+  done
+}
+
+create_and_push_manifest() {
+  local tag="$1"
+  local manifest="${IMAGE_TARGET}:${tag}"
+
+  echo "Creating multi-architecture manifest for ${manifest}..."
+  "$BUILDAH" manifest rm "$manifest" 2>/dev/null || true
+  "$BUILDAH" manifest create "$manifest"
+
+  for arch in $ARCHS; do
+    local slice="docker://${IMAGE_TARGET}:${tag}-${arch}"
+    add_slice_with_retry "$manifest" "$slice"
+  done
+
+  local attempt
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    echo "Pushing manifest list ${manifest} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+    if "$BUILDAH" manifest push --all --retry 5 --retry-delay 5s "$manifest" "docker://${manifest}"; then
+      echo "Successfully pushed manifest ${manifest}"
+      return 0
+    fi
+
+    if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+      echo "ERROR: Failed to push manifest ${manifest} after ${MAX_ATTEMPTS} attempts." >&2
+      exit 1
+    fi
+
+    local sleep_time=$((BASE_DELAY * attempt))
+    echo "Manifest push failed; backing off for ${sleep_time}s..."
+    sleep "${sleep_time}"
+  done
+}
+
+# 1. Manifest for commit SHA
+create_and_push_manifest "$SHORT_SHA"
+
+# 2. Manifest for branch ref slug (if provided)
+if [[ -n $REF_SLUG ]]; then
+  create_and_push_manifest "$REF_SLUG"
+fi
+
+echo "Multi-architecture manifests created and pushed successfully for ${IMAGE_TARGET}"
