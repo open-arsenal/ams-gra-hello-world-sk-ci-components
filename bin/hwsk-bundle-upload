@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# hwsk-bundle-upload
+# Packages distribution archives, extracts artifacts from builder container,
+# and uploads release assets to the GitLab Generic Package Registry.
+# ==============================================================================
+
+show_help() {
+  cat <<'EOF'
+Usage: hwsk-bundle-upload [OPTIONS]
+
+Options:
+  -p, --project <NAME>           Project name (e.g. sleet)
+  -t, --tag <TAG>                Release tag (e.g. v2026.10.01)
+  -a, --arch <ARCH>              Target architecture (amd64, arm64)
+  -v, --variant <VARIANT>        Bundle variant: runtime or devkit (default: runtime)
+  -i, --image <IMAGE>            Registry image base (e.g. $CI_REGISTRY_IMAGE)
+  --artifacts <LIST>             Space-delimited list of container artifact paths
+  --api-url <URL>                GitLab API base URL (default: $CI_API_V4_URL)
+  --project-id <ID>              GitLab project ID (default: $CI_PROJECT_ID)
+  --token <TOKEN>                Job token for package registry (default: $CI_JOB_TOKEN)
+  --attempts <NUM>               Maximum outer retry attempts (default: 5)
+  --delay <SECONDS>              Base delay in seconds between retries (default: 5)
+  -h, --help                     Show this help message
+
+Environment:
+  BUILDAH_BIN                    Binary to execute (default: buildah)
+  CURL_BIN                       Binary to execute (default: curl)
+  MAX_ATTEMPTS                   Maximum outer retry attempts (default: 5)
+  BASE_DELAY                     Base delay in seconds between retries (default: 5)
+EOF
+}
+
+PROJECT_NAME=""
+TAG=""
+ARCH="${ARCH:-amd64}"
+VARIANT="runtime"
+REGISTRY_IMAGE="${CI_REGISTRY_IMAGE:-}"
+ARTIFACTS=""
+API_URL="${CI_API_V4_URL:-}"
+PROJECT_ID="${CI_PROJECT_ID:-}"
+TOKEN="${CI_JOB_TOKEN:-}"
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
+BASE_DELAY="${BASE_DELAY:-5}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p | --project)
+      PROJECT_NAME="$2"
+      shift 2
+      ;;
+    -t | --tag)
+      TAG="$2"
+      shift 2
+      ;;
+    -a | --arch)
+      ARCH="$2"
+      shift 2
+      ;;
+    -v | --variant)
+      VARIANT="$2"
+      shift 2
+      ;;
+    -i | --image)
+      REGISTRY_IMAGE="$2"
+      shift 2
+      ;;
+    --artifacts)
+      ARTIFACTS="$2"
+      shift 2
+      ;;
+    --api-url)
+      API_URL="$2"
+      shift 2
+      ;;
+    --project-id)
+      PROJECT_ID="$2"
+      shift 2
+      ;;
+    --token)
+      TOKEN="$2"
+      shift 2
+      ;;
+    --attempts)
+      MAX_ATTEMPTS="$2"
+      shift 2
+      ;;
+    --delay)
+      BASE_DELAY="$2"
+      shift 2
+      ;;
+    -h | --help)
+      show_help
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: Unknown option: $1" >&2
+      show_help >&2
+      exit 1
+      ;;
+    *)
+      echo "ERROR: Unexpected argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z $PROJECT_NAME || -z $TAG ]]; then
+  echo "ERROR: --project and --tag are required." >&2
+  show_help >&2
+  exit 1
+fi
+
+BUILDAH="${BUILDAH_BIN:-buildah}"
+CURL="${CURL_BIN:-curl}"
+
+upload_file() {
+  local filepath="$1"
+  local filename
+  filename=$(basename "$filepath")
+
+  if [[ ! -f $filepath ]]; then
+    echo "ERROR: Cannot upload non-existent file: $filepath" >&2
+    exit 1
+  fi
+
+  echo "Uploading ${filename} to GitLab Generic Package Registry..."
+  if [[ -n $API_URL && -n $PROJECT_ID && -n $TOKEN ]]; then
+    local upload_url="${API_URL}/projects/${PROJECT_ID}/packages/generic/${PROJECT_NAME}/${TAG}/${filename}"
+    local attempt
+    for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+      echo "Uploading ${filename} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+      if "$CURL" --fail-with-body --no-progress-meter \
+        --connect-timeout 30 --max-time 1800 \
+        --retry 5 --retry-delay 5 --retry-all-errors --retry-max-time 600 \
+        --http1.1 \
+        --header "JOB-TOKEN: ${TOKEN}" \
+        --upload-file "$filepath" \
+        "$upload_url"; then
+        echo "Successfully uploaded ${filename}"
+        return 0
+      fi
+
+      if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+        echo "ERROR: Failed to upload ${filename} after ${MAX_ATTEMPTS} attempts." >&2
+        exit 1
+      fi
+
+      local sleep_time=$((BASE_DELAY * attempt))
+      echo "Upload failed; backing off for ${sleep_time}s..."
+      sleep "${sleep_time}"
+    done
+  else
+    echo "Notice: API_URL, PROJECT_ID, or TOKEN not set. Staged local file ${filepath} without remote upload."
+  fi
+}
+
+# 1. Package bundle via scripts/bundle.sh if present
+if [[ -x "scripts/bundle.sh" || -f "scripts/bundle.sh" ]]; then
+  echo "Preparing SBOM files for bundle..."
+  if [[ -f "sbom-runtime-${ARCH}.cdx.json" ]]; then
+    cp -f "sbom-runtime-${ARCH}.cdx.json" sbom-runtime.cdx.json
+  fi
+  if [[ $VARIANT == "devkit" && -f "sbom-builder-${ARCH}.cdx.json" ]]; then
+    cp -f "sbom-builder-${ARCH}.cdx.json" sbom-builder.cdx.json
+  fi
+
+  echo "Executing scripts/bundle.sh ${VARIANT} ${TAG} ${ARCH}..."
+  bash scripts/bundle.sh "$VARIANT" "$TAG" "$ARCH"
+
+  bundle_file=""
+  if [[ $VARIANT == "devkit" ]]; then
+    bundle_file="${PROJECT_NAME}-${TAG}-devkit-${ARCH}.tar.gz"
+  else
+    bundle_file="${PROJECT_NAME}-${TAG}-${ARCH}.tar.gz"
+  fi
+
+  if [[ -f $bundle_file ]]; then
+    upload_file "$bundle_file"
+  else
+    echo "Warning: Expected bundle file ${bundle_file} was not generated by scripts/bundle.sh" >&2
+  fi
+fi
+
+# 2. Extract and upload individual artifacts (only during runtime variant)
+CLEAN_ARTIFACTS=$(echo "${ARTIFACTS:-}" | tr -d '[],"' | xargs)
+
+if [[ $VARIANT == "runtime" && -n $CLEAN_ARTIFACTS && -n $REGISTRY_IMAGE ]]; then
+  echo "Extracting release artifacts from ${REGISTRY_IMAGE}/builder:${TAG} for ${ARCH}..."
+  CTR=""
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    echo "Preparing container from ${REGISTRY_IMAGE}/builder:${TAG} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+    if CTR=$("$BUILDAH" from --arch="${ARCH}" "${REGISTRY_IMAGE}/builder:${TAG}"); then
+      break
+    fi
+    if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+      echo "ERROR: Failed to create container from ${REGISTRY_IMAGE}/builder:${TAG} after ${MAX_ATTEMPTS} attempts." >&2
+      exit 1
+    fi
+    sleep $((BASE_DELAY * attempt))
+  done
+
+  for item in $CLEAN_ARTIFACTS; do
+    container_path="${item%%:*}"
+    base_name=$(basename "$container_path")
+    local_name=""
+
+    if [[ $base_name == *.so* ]]; then
+      lib_stem="${base_name%.so}"
+      local_name="${lib_stem}-${TAG}-el10-${ARCH}.so"
+    elif [[ $base_name == *.a ]]; then
+      lib_stem="${base_name%.a}"
+      local_name="${lib_stem}-${TAG}-el10-${ARCH}.a"
+    else
+      local_name="${base_name}-${TAG}-el10-${ARCH}"
+    fi
+
+    echo "Extracting ${container_path} -> ${local_name}..."
+    "$BUILDAH" run "$CTR" cat "${container_path}" >"${local_name}"
+    chmod +x "${local_name}"
+    upload_file "${local_name}"
+  done
+
+  "$BUILDAH" rm "$CTR" >/dev/null
+fi
+
+echo "Bundle and artifact upload processing finished for ${PROJECT_NAME} (${ARCH}, ${VARIANT})."

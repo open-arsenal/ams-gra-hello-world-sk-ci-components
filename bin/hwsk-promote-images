@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# hwsk-promote-images
+# Promotes commit SHA container images to release tag and latest manifests.
+# ==============================================================================
+
+show_help() {
+  cat <<'EOF'
+Usage: hwsk-promote-images [OPTIONS]
+
+Options:
+  -i, --image <IMAGE_BASE>        Base image repository (e.g. registry.gitlab.com/group/proj)
+  -s, --sha <SHORT_SHA>           Commit short SHA
+  -t, --tag <COMMIT_TAG>          Release tag to apply (e.g. v2026.10.01)
+  -d, --default-branch <BRANCH>   Default branch for ancestry check (default: main)
+  -c, --commit-sha <FULL_SHA>     Full commit SHA for git ancestry verification
+  -p, --protected <BOOL>          Whether the ref is protected (default: false)
+  --include-builder <BOOL>        Also promote ${IMAGE_BASE}/builder (default: true)
+  --attempts <NUM>                Maximum outer retry attempts (default: 5)
+  --delay <SECONDS>               Base delay in seconds between retries (default: 5)
+  -h, --help                      Show this help message
+
+Environment:
+  BUILDAH_BIN                     Binary to execute (default: buildah)
+  GIT_BIN                         Binary to execute (default: git)
+  MAX_ATTEMPTS                    Maximum outer retry attempts (default: 5)
+  BASE_DELAY                      Base delay in seconds between retries (default: 5)
+EOF
+}
+
+IMAGE_BASE=""
+SHORT_SHA=""
+COMMIT_TAG=""
+DEFAULT_BRANCH="${CI_DEFAULT_BRANCH:-main}"
+COMMIT_SHA="${CI_COMMIT_SHA:-}"
+PROTECTED="${CI_COMMIT_REF_PROTECTED:-false}"
+INCLUDE_BUILDER=true
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
+BASE_DELAY="${BASE_DELAY:-5}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i | --image)
+      IMAGE_BASE="$2"
+      shift 2
+      ;;
+    -s | --sha)
+      SHORT_SHA="$2"
+      shift 2
+      ;;
+    -t | --tag)
+      COMMIT_TAG="$2"
+      shift 2
+      ;;
+    -d | --default-branch)
+      DEFAULT_BRANCH="$2"
+      shift 2
+      ;;
+    -c | --commit-sha)
+      COMMIT_SHA="$2"
+      shift 2
+      ;;
+    -p | --protected)
+      PROTECTED="$2"
+      shift 2
+      ;;
+    --include-builder)
+      INCLUDE_BUILDER="$2"
+      shift 2
+      ;;
+    --attempts)
+      MAX_ATTEMPTS="$2"
+      shift 2
+      ;;
+    --delay)
+      BASE_DELAY="$2"
+      shift 2
+      ;;
+    -h | --help)
+      show_help
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: Unknown option: $1" >&2
+      show_help >&2
+      exit 1
+      ;;
+    *)
+      echo "ERROR: Unexpected argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z $IMAGE_BASE || -z $SHORT_SHA || -z $COMMIT_TAG ]]; then
+  echo "ERROR: --image, --sha, and --tag are all required." >&2
+  show_help >&2
+  exit 1
+fi
+
+BUILDAH="${BUILDAH_BIN:-buildah}"
+GIT="${GIT_BIN:-git}"
+
+inspect_manifest_with_retry() {
+  local target_ref="$1"
+  local attempt
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    if "$BUILDAH" manifest inspect "$target_ref" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [[ $attempt -lt $MAX_ATTEMPTS ]]; then
+      sleep $((BASE_DELAY * attempt))
+    fi
+  done
+  return 1
+}
+
+add_manifest_with_retry() {
+  local dest_manifest="$1"
+  local src_ref="$2"
+  local attempt
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    echo "Adding ${src_ref} to ${dest_manifest} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+    if "$BUILDAH" manifest add --all "$dest_manifest" "$src_ref"; then
+      return 0
+    fi
+
+    if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+      echo "ERROR: Failed to add ${src_ref} to ${dest_manifest} after ${MAX_ATTEMPTS} attempts." >&2
+      exit 1
+    fi
+
+    local sleep_time=$((BASE_DELAY * attempt))
+    echo "Manifest add failed; backing off for ${sleep_time}s..."
+    sleep "${sleep_time}"
+  done
+}
+
+push_manifest_with_retry() {
+  local manifest="$1"
+  local attempt
+  for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+    echo "Pushing manifest ${manifest} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+    if "$BUILDAH" manifest push --all --retry 5 --retry-delay 5s "$manifest" "docker://${manifest}"; then
+      echo "Successfully pushed manifest ${manifest}"
+      return 0
+    fi
+
+    if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+      echo "ERROR: Failed to push manifest ${manifest} after ${MAX_ATTEMPTS} attempts." >&2
+      exit 1
+    fi
+
+    local sleep_time=$((BASE_DELAY * attempt))
+    echo "Manifest push failed; backing off for ${sleep_time}s..."
+    sleep "${sleep_time}"
+  done
+}
+
+# 1. Verify pre-built commit image exists
+echo "Verifying pre-built image exists for commit ${SHORT_SHA}..."
+if ! inspect_manifest_with_retry "${IMAGE_BASE}:${SHORT_SHA}"; then
+  echo "ERROR: Commit ${SHORT_SHA} has no pre-built image in the registry. A commit build must succeed before tagging." >&2
+  exit 1
+fi
+
+promote_target() {
+  local target="$1"
+  local src_ref="docker://${target}:${SHORT_SHA}"
+  local dest_manifest="${target}:${COMMIT_TAG}"
+
+  echo "Promoting ${target} from ${SHORT_SHA} to ${COMMIT_TAG}..."
+  "$BUILDAH" manifest create "$dest_manifest"
+  add_manifest_with_retry "$dest_manifest" "$src_ref"
+  push_manifest_with_retry "$dest_manifest"
+}
+
+# 2. Promote builder if requested
+if [[ $INCLUDE_BUILDER == "true" ]]; then
+  if inspect_manifest_with_retry "${IMAGE_BASE}/builder:${SHORT_SHA}"; then
+    promote_target "${IMAGE_BASE}/builder"
+  else
+    echo "Notice: Builder manifest not found for ${SHORT_SHA}; skipping builder promotion."
+  fi
+fi
+
+# 3. Promote runtime image
+promote_target "${IMAGE_BASE}"
+
+# 4. Check ancestry and promote to :latest if protected and merged to default branch
+if [[ -n $COMMIT_SHA ]]; then
+  echo "Checking git ancestry against origin/${DEFAULT_BRANCH}..."
+  "$GIT" fetch origin "${DEFAULT_BRANCH}" --unshallow 2>/dev/null || "$GIT" fetch origin "${DEFAULT_BRANCH}" --depth=1000 2>/dev/null || true
+
+  if [[ $PROTECTED == "true" ]] && "$GIT" merge-base --is-ancestor "${COMMIT_SHA}" "origin/${DEFAULT_BRANCH}" 2>/dev/null; then
+    echo "Ref is protected and commit is ancestor of ${DEFAULT_BRANCH}; promoting to latest..."
+    local_latest="${IMAGE_BASE}:latest"
+    "$BUILDAH" manifest create "$local_latest"
+    add_manifest_with_retry "$local_latest" "docker://${IMAGE_BASE}:${SHORT_SHA}"
+    push_manifest_with_retry "$local_latest"
+    echo "Successfully promoted tag ${COMMIT_TAG} to latest"
+  else
+    echo "Commit ${COMMIT_SHA} is not ancestor of origin/${DEFAULT_BRANCH} or ref is not protected; skipping :latest promotion."
+  fi
+fi
+
+echo "Image promotion completed successfully for ${IMAGE_BASE}:${COMMIT_TAG}"

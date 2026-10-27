@@ -1,0 +1,141 @@
+stages:
+  - build
+  - manifest
+  - validate
+  - release
+
+default:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+
+variables:
+  BUILDAH_IMAGE: "quay.io/buildah/stable:v1.43.0-immutable"
+  RELEASE_CLI_IMAGE: "registry.gitlab.com/gitlab-org/release-cli:v0.24.0"
+  RUNNER_TAG_LINUX_AMD64_SMALL: "saas-linux-small-amd64"
+  RUNNER_TAG_LINUX_AMD64_MEDIUM: "saas-linux-medium-amd64"
+  RUNNER_TAG_LINUX_AMD64_LARGE: "saas-linux-large-amd64"
+  RUNNER_TAG_LINUX_ARM64_SMALL: "saas-linux-small-arm64"
+  RUNNER_TAG_LINUX_ARM64_MEDIUM: "saas-linux-medium-arm64"
+  RUNNER_TAG_LINUX_ARM64_LARGE: "saas-linux-large-arm64"
+
+.build-hwsk-ci-tools-base:
+  stage: build
+  image: $BUILDAH_IMAGE
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+  script:
+    - IMAGE_BASE="${CI_REGISTRY_IMAGE}/hwsk-ci-tools"
+    - buildah bud -t "${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}-${ARCH}" -f Containerfile .
+    - bin/hwsk-push-retry --image "${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}-${ARCH}"
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        buildah tag "${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}-${ARCH}" "${IMAGE_BASE}:${CI_COMMIT_TAG}-${ARCH}"
+        bin/hwsk-push-retry --image "${IMAGE_BASE}:${CI_COMMIT_TAG}-${ARCH}"
+      else
+        buildah tag "${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}-${ARCH}" "${IMAGE_BASE}:${CI_COMMIT_REF_SLUG}-${ARCH}"
+        bin/hwsk-push-retry --image "${IMAGE_BASE}:${CI_COMMIT_REF_SLUG}-${ARCH}"
+      fi
+
+build-hwsk-ci-tools-amd64:
+  extends: .build-hwsk-ci-tools-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_SMALL
+  variables:
+    ARCH: amd64
+
+build-hwsk-ci-tools-arm64:
+  extends: .build-hwsk-ci-tools-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_SMALL
+  variables:
+    ARCH: arm64
+
+manifest-hwsk-ci-tools:
+  stage: manifest
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_SMALL
+  image: $BUILDAH_IMAGE
+  needs:
+    - build-hwsk-ci-tools-amd64
+    - build-hwsk-ci-tools-arm64
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+  script:
+    - IMAGE_BASE="${CI_REGISTRY_IMAGE}/hwsk-ci-tools"
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        ./bin/hwsk-manifest-create --image "${IMAGE_BASE}" --sha "${CI_COMMIT_SHORT_SHA}" --ref "${CI_COMMIT_TAG}"
+        buildah manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
+        buildah manifest create "${IMAGE_BASE}:latest"
+        buildah manifest add --all "${IMAGE_BASE}:latest" "docker://${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}"
+        for attempt in 1 2 3 4 5; do
+          echo "Pushing manifest ${IMAGE_BASE}:latest (attempt ${attempt}/5)..."
+          if buildah manifest push --all --retry 5 --retry-delay 5s "${IMAGE_BASE}:latest" "docker://${IMAGE_BASE}:latest"; then
+            break
+          fi
+          if [ "$attempt" -eq 5 ]; then
+            echo "ERROR: Failed to push manifest ${IMAGE_BASE}:latest after 5 attempts." >&2
+            exit 1
+          fi
+          sleep $((5 * attempt))
+        done
+      else
+        ./bin/hwsk-manifest-create --image "${IMAGE_BASE}" --sha "${CI_COMMIT_SHORT_SHA}" --ref "${CI_COMMIT_REF_SLUG}"
+      fi
+
+validate-scripts:
+  stage: validate
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_SMALL
+  image: "${CI_REGISTRY_IMAGE}/hwsk-ci-tools:${CI_COMMIT_SHORT_SHA}"
+  needs:
+    - manifest-hwsk-ci-tools
+  script:
+    - make check
+    - make test
+
+.smoke-test-base:
+  stage: validate
+  image: "${CI_REGISTRY_IMAGE}/hwsk-ci-tools:${CI_COMMIT_SHORT_SHA}"
+  needs:
+    - manifest-hwsk-ci-tools
+  script:
+    - buildah --version
+    - syft --version
+    - release-cli --version
+    - hwsk-push-retry --help
+    - hwsk-manifest-create --help
+    - hwsk-promote-images --help
+    - hwsk-bundle-upload --help
+
+smoke-test-amd64:
+  extends: .smoke-test-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_SMALL
+
+smoke-test-arm64:
+  extends: .smoke-test-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_SMALL
+
+release-catalog:
+  stage: release
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_SMALL
+  image: $RELEASE_CLI_IMAGE
+  needs:
+    - validate-scripts
+    - smoke-test-amd64
+    - smoke-test-arm64
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]/
+  script:
+    - echo "Publishing CI Component Catalog release for ${CI_COMMIT_TAG}"
+  release:
+    name: "Release ${CI_COMMIT_TAG}"
+    tag_name: "$CI_COMMIT_TAG"
+    description: "HWSK CI Components Catalog Release ${CI_COMMIT_TAG}"

@@ -1,0 +1,16 @@
+# Build artifacts and packages
+build/
+dist/
+*.tar.gz
+*.cdx.json
+
+# Test and temporary files
+tmp/
+*.log
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

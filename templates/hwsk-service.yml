@@ -1,0 +1,426 @@
+spec:
+  inputs:
+    project_name:
+      type: string
+    publish_artifacts:
+      type: array
+      default: []
+    architectures:
+      type: array
+      default: ["amd64", "arm64"]
+    ci_tools_image:
+      type: string
+      default: "$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v1.2.5"
+    builder_image_base:
+      type: string
+      default: "quay.io/almalinuxorg/almalinux:10.1-20260129"
+    runtime_image_base:
+      type: string
+      default: "quay.io/almalinuxorg/10-micro:10.1-20260129"
+---
+
+default:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+
+stages:
+  - build-builder
+  - validate
+  - build-runtime
+  - test
+  - security
+  - manifest
+  - promote
+  - sbom
+  - release
+
+include:
+  - template: Jobs/Container-Scanning.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - template: Jobs/SAST-IaC.gitlab-ci.yml
+  - template: Jobs/SAST.gitlab-ci.yml
+
+variables:
+  AST_ENABLE_MR_PIPELINES: "true"
+  # providing tags that can be overriden by project/group vars
+  RUNNER_TAG_LINUX_AMD64_SMALL: "saas-linux-small-amd64"
+  RUNNER_TAG_LINUX_AMD64_MEDIUM: "saas-linux-medium-amd64"
+  RUNNER_TAG_LINUX_AMD64_LARGE: "saas-linux-large-amd64"
+
+  RUNNER_TAG_LINUX_ARM64_SMALL: "saas-linux-small-arm64"
+  RUNNER_TAG_LINUX_ARM64_MEDIUM: "saas-linux-medium-arm64"
+  RUNNER_TAG_LINUX_ARM64_LARGE: "saas-linux-large-arm64"
+
+# ── 1. Build Builder ──────────────────────────────────────────────────────────
+
+.build-builder-base:
+  stage: build-builder
+  image: $[[ inputs.ci_tools_image ]]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  variables:
+    BUILDER_IMAGE_SHA: "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_SHORT_SHA}-${ARCH}"
+    EXTRA_TAG: "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_REF_SLUG}-${ARCH}"
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+    - buildah pull --retry 5 --retry-delay 5s "${EXTRA_TAG}" || true
+  script:
+    - >-
+      buildah bud --layers
+      --target builder
+      --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]"
+      -t "${BUILDER_IMAGE_SHA}" -f Containerfile .
+    - hwsk-push-retry --image "${BUILDER_IMAGE_SHA}"
+    - buildah tag "${BUILDER_IMAGE_SHA}" "${EXTRA_TAG}"
+    - hwsk-push-retry --image "${EXTRA_TAG}"
+
+build-builder-amd64:
+  extends: .build-builder-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  variables:
+    ARCH: amd64
+
+build-builder-arm64:
+  extends: .build-builder-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_MEDIUM
+  variables:
+    ARCH: arm64
+
+# ── 2. Validate (runs inside builder image) ───────────────────────────────────
+
+.validate-base:
+  stage: validate
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  script:
+    - make gate
+
+validate-amd64:
+  extends: .validate-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  image: "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_SHORT_SHA}-amd64"
+  needs:
+    - build-builder-amd64
+
+validate-arm64:
+  extends: .validate-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_MEDIUM
+  image: "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_SHORT_SHA}-arm64"
+  needs:
+    - build-builder-arm64
+
+# ── 3. Build Runtime ──────────────────────────────────────────────────────────
+
+.build-runtime-base:
+  stage: build-runtime
+  image: $[[ inputs.ci_tools_image ]]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  variables:
+    IMAGE_SHA: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}-${ARCH}"
+    BUILDER_PREFIX: "${CI_REGISTRY_IMAGE}/"
+    BUILDER_TAG: ":${CI_COMMIT_SHORT_SHA}-${ARCH}"
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+    - buildah pull --retry 5 --retry-delay 5s "${EXTRA_TAG}" || true
+  script:
+    - >-
+      buildah bud --layers --format docker
+      --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]"
+      --build-arg RUNTIME_IMAGE="$[[ inputs.runtime_image_base ]]"
+      --build-arg BUILDER_PREFIX="${BUILDER_PREFIX}"
+      --build-arg BUILDER_TAG="${BUILDER_TAG}"
+      -t "${IMAGE_SHA}" -f Containerfile .
+    - hwsk-push-retry --image "${IMAGE_SHA}"
+    - |
+      EXTRA_TAG="${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_SLUG}-${ARCH}"
+      buildah tag "${IMAGE_SHA}" "${EXTRA_TAG}"
+      hwsk-push-retry --image "${EXTRA_TAG}"
+
+build-runtime-amd64:
+  extends: .build-runtime-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  needs:
+    - job: build-builder-amd64
+      optional: true
+    - job: validate-amd64
+  variables:
+    ARCH: amd64
+
+build-runtime-arm64:
+  extends: .build-runtime-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_MEDIUM
+  needs:
+    - job: build-builder-arm64
+      optional: true
+    - job: validate-arm64
+  variables:
+    ARCH: arm64
+
+# ── 4. Test (Functional Verification) ─────────────────────────────────────────
+# Projects override or define service-specific integration test harnesses in this stage.
+
+# ── 5. Security (Container CVE Scanning & Secret Detection) ───────────────────
+
+container_scanning:
+  rules:
+    - when: never
+
+container_scanning_amd64:
+  extends: container_scanning
+  stage: security
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  needs:
+    - job: build-runtime-amd64
+  variables:
+    CS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}-amd64"
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^feat\//
+
+container_scanning_arm64:
+  extends: container_scanning
+  stage: security
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  needs:
+    - job: build-runtime-arm64
+  variables:
+    CS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}-arm64"
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^feat\//
+
+secret_detection:
+  stage: security
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^feat\//
+  needs: []
+
+# ── 6. Manifest (Assembled only after test & security pass) ───────────────────
+
+manifest-builder:
+  stage: manifest
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  image: $[[ inputs.ci_tools_image ]]
+  needs:
+    - build-builder-amd64
+    - build-builder-arm64
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+  script:
+    - hwsk-manifest-create --image "${CI_REGISTRY_IMAGE}" --name "builder" --sha "${CI_COMMIT_SHORT_SHA}" --ref "${CI_COMMIT_REF_SLUG}"
+
+manifest-runtime:
+  stage: manifest
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  image: $[[ inputs.ci_tools_image ]]
+  needs:
+    - build-runtime-amd64
+    - build-runtime-arm64
+    - job: container_scanning_amd64
+      optional: true
+    - job: container_scanning_arm64
+      optional: true
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+  script:
+    - hwsk-manifest-create --image "${CI_REGISTRY_IMAGE}" --sha "${CI_COMMIT_SHORT_SHA}" --ref "${CI_COMMIT_REF_SLUG}"
+
+# ── 7. Promote (Tags only: verifies pre-built SHA image and promotes) ─────────
+
+promote-images:
+  stage: promote
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  image: $[[ inputs.ci_tools_image ]]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]/
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+  script:
+    - hwsk-promote-images --image "${CI_REGISTRY_IMAGE}" --sha "${CI_COMMIT_SHORT_SHA}" --tag "${CI_COMMIT_TAG}" --commit-sha "${CI_COMMIT_SHA}" --protected "${CI_COMMIT_REF_PROTECTED:-false}"
+
+# ── 8. SBOM (Dual-platform via Syft in hwsk-ci-tools) ─────────────────────────
+
+.sbom-base:
+  stage: sbom
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  image: $[[ inputs.ci_tools_image ]]
+  needs:
+    - job: manifest-runtime
+      optional: true
+    - job: manifest-builder
+      optional: true
+    - job: promote-images
+      optional: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]/
+  variables:
+    SYFT_REGISTRY_AUTH_AUTHORITY: "${CI_REGISTRY}"
+    SYFT_REGISTRY_AUTH_USERNAME: "${CI_REGISTRY_USER}"
+    SYFT_REGISTRY_AUTH_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+  script:
+    - |
+      TARGET_TAG="${CI_COMMIT_SHORT_SHA}"
+      if [[ -n "${CI_COMMIT_TAG:-}" ]]; then
+        TARGET_TAG="${CI_COMMIT_TAG}"
+      fi
+      syft --platform "linux/${ARCH}" registry:"${CI_REGISTRY_IMAGE}:${TARGET_TAG}" -o cyclonedx-json > "sbom-runtime-${ARCH}.cdx.json"
+      syft --platform "linux/${ARCH}" registry:"${CI_REGISTRY_IMAGE}/builder:${TARGET_TAG}" -o cyclonedx-json > "sbom-builder-${ARCH}.cdx.json"
+  artifacts:
+    paths:
+      - "sbom-runtime-${ARCH}.cdx.json"
+      - "sbom-builder-${ARCH}.cdx.json"
+    expire_in: 90 days
+
+sbom-amd64:
+  extends: .sbom-base
+  variables:
+    ARCH: amd64
+
+sbom-arm64:
+  extends: .sbom-base
+  variables:
+    ARCH: arm64
+
+# ── 9. Release (Bundles, generic package uploads, and GitLab release) ─────────
+
+.bundle-base:
+  stage: release
+  image: $[[ inputs.ci_tools_image ]]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]/
+  before_script:
+    - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
+    - |
+      for img_ref in "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}" "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_TAG}"; do
+        for attempt in 1 2 3 4 5; do
+          echo "Pulling ${img_ref} for ${ARCH} (attempt ${attempt}/5)..."
+          if buildah pull --arch="${ARCH}" --retry 5 --retry-delay 5s "${img_ref}"; then
+            break
+          fi
+          if [ "$attempt" -eq 5 ]; then
+            echo "ERROR: Failed to pull ${img_ref} after 5 attempts." >&2
+            exit 1
+          fi
+          sleep $((5 * attempt))
+        done
+      done
+
+bundle-runtime-amd64:
+  extends: .bundle-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  needs:
+    - sbom-amd64
+    - promote-images
+  variables:
+    ARCH: amd64
+    VARIANT: runtime
+  script:
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant runtime --image "$CI_REGISTRY_IMAGE" --artifacts "$[[ inputs.publish_artifacts ]]"
+
+bundle-runtime-arm64:
+  extends: .bundle-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_MEDIUM
+  needs:
+    - sbom-arm64
+    - promote-images
+  variables:
+    ARCH: arm64
+    VARIANT: runtime
+  script:
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant runtime --image "$CI_REGISTRY_IMAGE" --artifacts "$[[ inputs.publish_artifacts ]]"
+
+bundle-devkit-amd64:
+  extends: .bundle-base
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  needs:
+    - sbom-amd64
+    - promote-images
+  variables:
+    ARCH: amd64
+    VARIANT: devkit
+  script:
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant devkit --image "$CI_REGISTRY_IMAGE"
+
+bundle-devkit-arm64:
+  extends: .bundle-base
+  tags:
+    - $RUNNER_TAG_LINUX_ARM64_MEDIUM
+  needs:
+    - sbom-arm64
+    - promote-images
+  variables:
+    ARCH: arm64
+    VARIANT: devkit
+  script:
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant devkit --image "$CI_REGISTRY_IMAGE"
+
+release:
+  stage: release
+  tags:
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
+  image: $[[ inputs.ci_tools_image ]]
+  needs:
+    - bundle-runtime-amd64
+    - bundle-runtime-arm64
+    - bundle-devkit-amd64
+    - bundle-devkit-arm64
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]/
+  environment:
+    name: production
+    action: start
+  script:
+    - echo "Creating GitLab Release for ${CI_COMMIT_TAG}..."
+    - |
+      release-cli create --name "Release ${CI_COMMIT_TAG}" --tag-name "${CI_COMMIT_TAG}" \
+        --description "Release ${CI_COMMIT_TAG} for $[[ inputs.project_name ]]" \
+        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-amd64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-amd64.tar.gz\"}" \
+        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-arm64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-arm64.tar.gz\"}" \
+        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-amd64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-amd64.tar.gz\"}" \
+        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-arm64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-arm64.tar.gz\"}"

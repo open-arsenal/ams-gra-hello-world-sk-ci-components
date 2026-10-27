@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# hwsk-push-retry
+# Pushes a container image with retry attempts and linear backoff.
+# ==============================================================================
+
+show_help() {
+  cat <<'EOF'
+Usage: hwsk-push-retry [OPTIONS] <IMAGE_REF>
+       hwsk-push-retry --image <IMAGE_REF> [OPTIONS]
+
+Options:
+  -i, --image <IMAGE_REF>    Image reference to push
+  -a, --attempts <NUM>       Maximum outer retry attempts (default: 5)
+  -d, --delay <SECONDS>      Base delay in seconds between retries (default: 5)
+  -h, --help                 Show this help message
+
+Environment:
+  BUILDAH_BIN                Binary to execute (default: buildah)
+  MAX_ATTEMPTS               Maximum outer retry attempts (default: 5)
+  BASE_DELAY                 Base delay in seconds between retries (default: 5)
+EOF
+}
+
+IMAGE=""
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
+BASE_DELAY="${BASE_DELAY:-5}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i | --image)
+      IMAGE="$2"
+      shift 2
+      ;;
+    -a | --attempts)
+      MAX_ATTEMPTS="$2"
+      shift 2
+      ;;
+    -d | --delay)
+      BASE_DELAY="$2"
+      shift 2
+      ;;
+    -h | --help)
+      show_help
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: Unknown option: $1" >&2
+      show_help >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z $IMAGE ]]; then
+        IMAGE="$1"
+        shift
+      else
+        echo "ERROR: Unexpected argument: $1" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+if [[ -z $IMAGE ]]; then
+  echo "ERROR: Image reference is required." >&2
+  show_help >&2
+  exit 1
+fi
+
+BUILDAH="${BUILDAH_BIN:-buildah}"
+
+for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+  echo "Pushing image ${IMAGE} (attempt ${attempt}/${MAX_ATTEMPTS})..."
+  if "$BUILDAH" push --retry 5 --retry-delay 5s "${IMAGE}"; then
+    echo "Successfully pushed ${IMAGE}"
+    exit 0
+  fi
+
+  if [[ $attempt -eq $MAX_ATTEMPTS ]]; then
+    echo "ERROR: Failed to push image ${IMAGE} after ${MAX_ATTEMPTS} attempts." >&2
+    exit 1
+  fi
+
+  SLEEP_TIME=$((BASE_DELAY * attempt))
+  echo "Push failed; backing off for ${SLEEP_TIME}s..."
+  sleep "${SLEEP_TIME}"
+done
