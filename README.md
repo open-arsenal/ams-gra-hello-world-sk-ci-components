@@ -45,7 +45,7 @@ Include the component in your service repository's `.gitlab-ci.yml`:
 
 ```yaml
 include:
-  - component: $CI_SERVER_FQDN/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-service@v1.2.5
+  - component: $CI_SERVER_FQDN/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-service@v1.3.1
     inputs:
       project_name: "sleet"
       publish_artifacts:
@@ -60,7 +60,7 @@ include:
 | `project_name` | string | *required* | Target service name (e.g. `sleet`, `supercell`, `squall`) |
 | `publish_artifacts` | array | `[]` | List of container artifact paths to extract and upload to Generic Packages |
 | `architectures` | array | `["amd64", "arm64"]` | List of runner architectures to compile and validate against |
-| `ci_tools_image` | string | `$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v1.2.5` | Container image containing CI helper utilities |
+| `ci_tools_image` | string | `$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v1.3.1` | Container image containing CI helper utilities |
 | `builder_image_base` | string | `quay.io/almalinuxorg/almalinux:10.1-20260129` | Base image for the dev/builder stages |
 | `runtime_image_base` | string | `quay.io/almalinuxorg/10-micro:10.1-20260129` | Base image for minimal production runtime slices |
 
@@ -119,11 +119,15 @@ make gate-fast
 ### 3. Container Assembly
 Assemble the `hwsk-ci-tools` container image locally:
 ```bash
-make build-runtime-image    # Build hwsk-ci-tools:v1.2.5
+make build-runtime-image    # Build hwsk-ci-tools:v1.3.1
 make image                  # Alias to build-runtime-image
 ```
 
 ---
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the local verification workflow, code style guidelines, and merge request requirements.
 
 ## License
 

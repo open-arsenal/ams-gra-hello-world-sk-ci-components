@@ -7,7 +7,7 @@ SHELL := /usr/bin/env bash
 # Execution Mode: 0 = native direct execution (default), 1 = wrap in Podman dev container
 CONTAINER  ?= 0
 IMAGE_NAME ?= hwsk-ci-tools
-TAG        ?= v1.2.5
+TAG        ?= v1.3.1
 
 ifeq ($(CONTAINER),1)
 EXEC := podman run --rm \
@@ -52,6 +52,10 @@ fmt:
 	$(EXEC) $(CMD_FMT)
 
 audit:
+	@test -f LICENSE || test -f LICENSE.md || { echo "ERROR: LICENSE or LICENSE.md must exist at repository root"; exit 1; }
+	@test -f INTENT.md || { echo "ERROR: INTENT.md must exist at repository root"; exit 1; }
+	@test -f README.md || { echo "ERROR: README.md must exist at repository root"; exit 1; }
+	@test -f CONTRIBUTING.md || { echo "ERROR: CONTRIBUTING.md must exist at repository root"; exit 1; }
 	@echo "No third-party packages to audit."
 
 licenses:
@@ -60,7 +64,7 @@ licenses:
 gate-fast: check-fast test-fast
 	@echo "gate-fast passed."
 
-gate: check test build-runtime-image
+gate: check test audit build-runtime-image
 	@echo "gate passed."
 
 clean:

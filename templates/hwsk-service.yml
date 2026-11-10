@@ -10,7 +10,7 @@ spec:
       default: ["amd64", "arm64"]
     ci_tools_image:
       type: string
-      default: "$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v1.2.5"
+      default: "$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v1.3.1"
     builder_image_base:
       type: string
       default: "quay.io/almalinuxorg/almalinux:10.1-20260129"
@@ -69,10 +69,31 @@ variables:
     EXTRA_TAG: "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_REF_SLUG}-${ARCH}"
   before_script:
     - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
-    - buildah pull --retry 5 --retry-delay 5s "${EXTRA_TAG}" || true
   script:
+    - |
+      BASE_BUILDER_ARG=""
+      if grep -qE '^FROM .* AS deps([[:space:]]|$)' Containerfile; then
+        BUILDER_BASE_HASH=$( (printf '%s\n' "$[[ inputs.builder_image_base ]]"; awk '/^FROM .* AS (builder-base|builder)([[:space:]]|$)/{exit} !/^ARG (ALMA_)?RUNTIME_IMAGE=/ {print}' Containerfile 2>/dev/null || true; cat rust-toolchain.toml Cargo.lock Cargo.toml */Cargo.toml */*/Cargo.toml vcpkg.json 2>/dev/null || true) | sha256sum | cut -c1-16 )
+        BUILDER_BASE_TAG="${CI_REGISTRY_IMAGE}/builder:base-${BUILDER_BASE_HASH}-${ARCH}"
+        echo "Computed builder dependency hash: ${BUILDER_BASE_HASH} (arch: ${ARCH})"
+        if buildah pull "${BUILDER_BASE_TAG}"; then
+          echo "Found pre-built builder base image: ${BUILDER_BASE_TAG}. Using as builder base."
+        else
+          echo "No pre-built builder base found for hash ${BUILDER_BASE_HASH}. Compiling base dependencies..."
+          buildah bud --layers \
+            --target deps \
+            --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]" \
+            -t "${BUILDER_BASE_TAG}" \
+            -f Containerfile .
+          hwsk-push-retry --image "${BUILDER_BASE_TAG}"
+        fi
+        BASE_BUILDER_ARG="--build-arg BASE_BUILDER_IMAGE=${BUILDER_BASE_TAG}"
+      else
+        buildah pull --retry 5 --retry-delay 5s "${EXTRA_TAG}" || true
+      fi
     - >-
       buildah bud --layers
+      ${BASE_BUILDER_ARG}
       --target builder
       --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]"
       -t "${BUILDER_IMAGE_SHA}" -f Containerfile .
@@ -234,6 +255,8 @@ manifest-builder:
   needs:
     - build-builder-amd64
     - build-builder-arm64
+    - validate-amd64
+    - validate-arm64
   rules:
     - if: $CI_COMMIT_TAG
       when: never
