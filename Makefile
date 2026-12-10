@@ -5,9 +5,9 @@
 SHELL := /usr/bin/env bash
 
 # Execution Mode: 0 = native direct execution (default), 1 = wrap in Podman dev container
-CONTAINER  ?= 0
+CONTAINER ?= 0
 IMAGE_NAME ?= hwsk-ci-tools
-TAG        ?= v1.3.1
+TAG ?= v2.0.1
 
 ifeq ($(CONTAINER),1)
 EXEC := podman run --rm \
@@ -24,7 +24,7 @@ endif
 CMD_CHECK_FMT  ?= shfmt -i 2 -s -ci -d bin/ tests/
 CMD_FMT        ?= shfmt -i 2 -s -ci -w bin/ tests/
 CMD_CHECK_BASH ?= for f in bin/* tests/*.sh; do [ -f "$$f" ] && bash -n "$$f" || exit 1; done
-CMD_CHECK_YAML ?= python3 -c "import yaml; list(yaml.safe_load_all(open('templates/hwsk-service.yml'))); list(yaml.safe_load_all(open('.gitlab-ci.yml')))"
+CMD_CHECK_YAML ?= python3 -c "import glob, re, sys, yaml; files = sorted(glob.glob('templates/*.yml')) + ['.gitlab-ci.yml']; [sys.exit(f'Inline Python script in {p}') if re.search(r'python3?\s+(?:-?\s*<<|-c\b)', open(p, encoding='utf-8').read()) else list(yaml.safe_load_all(re.sub(r'\$\[\[\s*inputs\.[A-Za-z0-9_.-]+\s*\]\]', 'INPUT_PLACEHOLDER', open(p, encoding='utf-8').read()))) for p in files]"
 CMD_TEST       ?= tests/run_tests.sh
 
 .PHONY: build test test-fast check check-fast fmt audit licenses gate gate-fast clean \
@@ -68,7 +68,7 @@ gate: check test audit build-runtime-image
 	@echo "gate passed."
 
 clean:
-	rm -rf build/ dist/ tmp/ *.tar.gz *.log
+	rm -rf build/ dist/ tmp/ *.tar.gz *.sha256 *.log
 
 # ── CONTAINER IMAGE ASSEMBLY ──────────────────────────────────────────────────
 build-builder-image:

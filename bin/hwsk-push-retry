@@ -12,34 +12,62 @@ Usage: hwsk-push-retry [OPTIONS] <IMAGE_REF>
        hwsk-push-retry --image <IMAGE_REF> [OPTIONS]
 
 Options:
-  -i, --image <IMAGE_REF>    Image reference to push
-  -a, --attempts <NUM>       Maximum outer retry attempts (default: 5)
-  -d, --delay <SECONDS>      Base delay in seconds between retries (default: 5)
-  -h, --help                 Show this help message
+  -i, --image <IMAGE_REF>            Image reference to push
+  -a, --attempts <NUM>               Maximum outer retry attempts (default: 5)
+  -d, --delay <SECONDS>              Base delay in seconds between retries (default: 5)
+  -f, --compression-format <FMT>     Compression format for layers (default: gzip)
+  -l, --compression-level <NUM>      Compression level for layers (default: 1)
+  -h, --help                         Show this help message
 
 Environment:
-  BUILDAH_BIN                Binary to execute (default: buildah)
-  MAX_ATTEMPTS               Maximum outer retry attempts (default: 5)
-  BASE_DELAY                 Base delay in seconds between retries (default: 5)
+  BUILDAH_BIN                        Binary to execute (default: buildah)
+  MAX_ATTEMPTS                       Maximum outer retry attempts (default: 5)
+  BASE_DELAY                         Base delay in seconds between retries (default: 5)
+  COMPRESSION_FORMAT                 Compression format for layers (default: gzip)
+  COMPRESSION_LEVEL                  Compression level for layers (default: 1)
 EOF
 }
 
 IMAGE=""
+BUILDAH_BIN="${BUILDAH_BIN:-buildah}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
 BASE_DELAY="${BASE_DELAY:-5}"
+COMPRESSION_FORMAT="${COMPRESSION_FORMAT:-gzip}"
+COMPRESSION_LEVEL="${COMPRESSION_LEVEL:-1}"
+
+require_arg() {
+  if [[ $2 -lt 2 ]]; then
+    echo "ERROR: $1 requires an argument." >&2
+    show_help >&2
+    exit 1
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -i | --image)
+      require_arg "$1" "$#"
       IMAGE="$2"
       shift 2
       ;;
     -a | --attempts)
+      require_arg "$1" "$#"
       MAX_ATTEMPTS="$2"
       shift 2
       ;;
     -d | --delay)
+      require_arg "$1" "$#"
       BASE_DELAY="$2"
+      shift 2
+      ;;
+    -f | --compression-format)
+      require_arg "$1" "$#"
+      COMPRESSION_FORMAT="$2"
+      shift 2
+      ;;
+    -l | --compression-level)
+      require_arg "$1" "$#"
+      COMPRESSION_LEVEL="$2"
       shift 2
       ;;
     -h | --help)
@@ -69,11 +97,12 @@ if [[ -z $IMAGE ]]; then
   exit 1
 fi
 
-BUILDAH="${BUILDAH_BIN:-buildah}"
-
 for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
   echo "Pushing image ${IMAGE} (attempt ${attempt}/${MAX_ATTEMPTS})..."
-  if "$BUILDAH" push --retry 5 --retry-delay 5s "${IMAGE}"; then
+  if "$BUILDAH_BIN" push \
+    --compression-format "${COMPRESSION_FORMAT}" \
+    --compression-level "${COMPRESSION_LEVEL}" \
+    --retry 5 --retry-delay 5s "${IMAGE}"; then
     echo "Successfully pushed ${IMAGE}"
     exit 0
   fi
