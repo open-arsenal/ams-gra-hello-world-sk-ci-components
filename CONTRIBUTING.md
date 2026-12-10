@@ -19,7 +19,7 @@ Install the following host tools for default native execution (`CONTAINER=0` in 
 - Python 3 with `PyYAML` (`python3` and `import yaml`, invoked by `make check` to parse [`templates/hwsk-service.yml`](templates/hwsk-service.yml) and [`.gitlab-ci.yml`](.gitlab-ci.yml))
 
 
-For containerized execution (`CONTAINER=1`) and image assembly, [`Containerfile`](Containerfile) builds `hwsk-ci-tools:$(TAG)` and `hwsk-ci-tools-dev:$(TAG)` on the Buildah base image pinned in [`Containerfile`](Containerfile). The image installs `binutils`, `jq`, `curl`, `git`, `tar`, `gzip`, `which`, `make`, `python3`, `python3-pyyaml`, `shfmt`, Anchore `syft`, GitLab `release-cli`, and `bin/hwsk-*` in `/usr/local/bin/`.
+For containerized execution (`CONTAINER=1`) and image assembly, [`Containerfile`](Containerfile) builds `hwsk-ci-tools:$(TAG)` and `hwsk-ci-tools-dev:$(TAG)` on the Buildah base image pinned in [`Containerfile`](Containerfile). The image installs `epel-release`, `binutils`, `jq`, `curl`, `git`, `tar`, `gzip`, `which`, `make`, `python3`, `python3-pyyaml`, `shfmt`, Anchore `syft`, GitLab CLI (`glab`), and `bin/hwsk-*` in `/usr/local/bin/`.
 
 
 ## Building and testing locally
@@ -90,7 +90,7 @@ make test CONTAINER=1
 make gate-fast CONTAINER=1
 
 # Run a smoke check on the packaged container tools and hwsk-* CLI scripts
-podman run --rm hwsk-ci-tools:latest bash -c "buildah --version && syft --version && release-cli --version && hwsk-push-retry --help >/dev/null && hwsk-manifest-create --help >/dev/null && hwsk-promote-images --help >/dev/null && hwsk-bundle-upload --help >/dev/null"
+podman run --rm hwsk-ci-tools:latest bash -c "buildah --version && syft --version && glab --version && hwsk-push-retry --help >/dev/null && hwsk-manifest-create --help >/dev/null && hwsk-promote-images --help >/dev/null && hwsk-bundle-upload --help >/dev/null"
 ```
 
 
@@ -100,7 +100,7 @@ podman run --rm hwsk-ci-tools:latest bash -c "buildah --version && syft --versio
 
 - **Shell scripts (`bin/hwsk-*` and [`tests/run_tests.sh`](tests/run_tests.sh)):** Start every script with `#!/usr/bin/env bash` and `set -euo pipefail`. Format scripts with `make fmt` (`shfmt -i 2 -s -ci -w bin/ tests/`) and verify syntax with `bash -n` via `make check`. Support `-h` and `--help` flags and override variables (`BUILDAH_BIN`, `GIT_BIN`, `CURL_BIN`, `MAX_ATTEMPTS`, and `BASE_DELAY`) in `bin/hwsk-*`.
 - **Component and pipeline YAML ([`templates/hwsk-service.yml`](templates/hwsk-service.yml) and [`.gitlab-ci.yml`](.gitlab-ci.yml)):** Validate YAML Ain't Markup Language (YAML) syntax with `python3` and `yaml.safe_load_all` via `make check`. Parameterize GitLab hosts, Open Container Initiative (OCI) registries, and namespaces with `${CI_SERVER_FQDN}`, `${CI_API_V4_URL}`, `${CI_REGISTRY}`, `${CI_JOB_TOKEN}`, and `${HELLO_WORLD_SK_NAMESPACE}`. Do not commit hardcoded internal hostnames, namespaces, or tokens.
-- **Container supply-chain verification ([`Containerfile`](Containerfile)):** Pin base images and external tool versions explicitly. Verify downloaded `syft` and `release-cli` archives on `amd64` and `arm64` using Secure Hash Algorithm (SHA) 256 checksums (`sha256sum -c`). Do not pipe remote scripts to a shell.
+- **Container supply-chain verification ([`Containerfile`](Containerfile)):** Pin base images and external tool versions explicitly. Verify downloaded `syft` archives on `amd64` and `arm64` using Secure Hash Algorithm (SHA) 256 checksums (`sha256sum -c`) and copy `shfmt` and `glab` from pinned upstream images. Do not pipe remote scripts to a shell.
 - **Documentation and acronyms ([`README.md`](README.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md)):** Expand standard acronyms canonically on first use, including AMS GRA, HWSK, and Software Bill of Materials (SBOM). Also expand Static Application Security Testing (SAST) and Infrastructure as Code (IaC) on first use. Use `GitLab CI`, `CI/CD`, or lowercase `continuous integration` in prose because Open Mission Systems (OMS) v2.5 reserves `CI` for `Configuration Item` and `Controlled Interface`.
 
 
@@ -128,7 +128,7 @@ On merge requests and branches, the GitLab CI pipeline ([`.gitlab-ci.yml`](.gitl
 
 - `build` stage (`build-hwsk-ci-tools-amd64` and `build-hwsk-ci-tools-arm64`): builds and pushes `amd64` and `arm64` `hwsk-ci-tools` container images from [`Containerfile`](Containerfile) using Buildah and `bin/hwsk-push-retry`.
 - `manifest` stage (`manifest-hwsk-ci-tools`): creates and pushes the multi-architecture `hwsk-ci-tools` manifest list using `bin/hwsk-manifest-create`.
-- `validate` stage (`validate-scripts`, `smoke-test-amd64`, and `smoke-test-arm64`): runs `make check` and `make test` inside the built `hwsk-ci-tools` image. It also checks `buildah --version`, `syft --version`, `release-cli --version`, and `hwsk-* --help` on `amd64` and `arm64`.
+- `validate` stage (`validate-scripts`, `smoke-test-amd64`, and `smoke-test-arm64`): runs `make check` and `make test` inside the built `hwsk-ci-tools` image. It also checks `buildah --version`, `syft --version`, `glab --version`, and `hwsk-* --help` on `amd64` and `arm64`.
 
 
 All required GitLab CI jobs must pass before merge.

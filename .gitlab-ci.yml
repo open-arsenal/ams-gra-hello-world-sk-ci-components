@@ -4,7 +4,22 @@ stages:
   - validate
   - release
 
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release\/v/
+      when: never
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_COMMIT_BRANCH !~ /^release\/v/
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^release\//
+
 default:
+  interruptible: true
   retry:
     max: 2
     when:
@@ -13,8 +28,8 @@ default:
       - api_failure
 
 variables:
-  BUILDAH_IMAGE: "quay.io/buildah/stable:v1.43.0-immutable"
-  RELEASE_CLI_IMAGE: "registry.gitlab.com/gitlab-org/release-cli:v0.24.0"
+  BUILDAH_IMAGE: "quay.io/buildah/stable:v1.43.4-immutable"
+  GLAB_IMAGE: "registry.gitlab.com/gitlab-org/cli:v1.130.0"
   RUNNER_TAG_LINUX_AMD64_SMALL: "saas-linux-small-amd64"
   RUNNER_TAG_LINUX_AMD64_MEDIUM: "saas-linux-medium-amd64"
   RUNNER_TAG_LINUX_AMD64_LARGE: "saas-linux-large-amd64"
@@ -43,14 +58,14 @@ variables:
 build-hwsk-ci-tools-amd64:
   extends: .build-hwsk-ci-tools-base
   tags:
-    - $RUNNER_TAG_LINUX_AMD64_SMALL
+    - $RUNNER_TAG_LINUX_AMD64_MEDIUM
   variables:
     ARCH: amd64
 
 build-hwsk-ci-tools-arm64:
   extends: .build-hwsk-ci-tools-base
   tags:
-    - $RUNNER_TAG_LINUX_ARM64_SMALL
+    - $RUNNER_TAG_LINUX_ARM64_MEDIUM
   variables:
     ARCH: arm64
 
@@ -69,20 +84,25 @@ manifest-hwsk-ci-tools:
     - |
       if [ -n "${CI_COMMIT_TAG:-}" ]; then
         ./bin/hwsk-manifest-create --image "${IMAGE_BASE}" --sha "${CI_COMMIT_SHORT_SHA}" --ref "${CI_COMMIT_TAG}"
-        buildah manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
-        buildah manifest create "${IMAGE_BASE}:latest"
-        buildah manifest add --all "${IMAGE_BASE}:latest" "docker://${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}"
-        for attempt in 1 2 3 4 5; do
-          echo "Pushing manifest ${IMAGE_BASE}:latest (attempt ${attempt}/5)..."
-          if buildah manifest push --all --retry 5 --retry-delay 5s "${IMAGE_BASE}:latest" "docker://${IMAGE_BASE}:latest"; then
-            break
-          fi
-          if [ "$attempt" -eq 5 ]; then
-            echo "ERROR: Failed to push manifest ${IMAGE_BASE}:latest after 5 attempts." >&2
-            exit 1
-          fi
-          sleep $((5 * attempt))
-        done
+        git fetch origin "${CI_DEFAULT_BRANCH}" --unshallow 2>/dev/null || git fetch origin "${CI_DEFAULT_BRANCH}" --depth=1000 2>/dev/null || true
+        if [ "${CI_COMMIT_REF_PROTECTED:-false}" = "true" ] && [[ ! "${CI_COMMIT_TAG}" =~ -rc\. ]] && git merge-base --is-ancestor "${CI_COMMIT_SHA}" "origin/${CI_DEFAULT_BRANCH}" 2>/dev/null; then
+          buildah manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
+          buildah manifest create "${IMAGE_BASE}:latest"
+          buildah manifest add --all "${IMAGE_BASE}:latest" "docker://${IMAGE_BASE}:${CI_COMMIT_SHORT_SHA}"
+          for attempt in 1 2 3 4 5; do
+            echo "Pushing manifest ${IMAGE_BASE}:latest (attempt ${attempt}/5)..."
+            if buildah manifest push --all --retry 5 --retry-delay 5s "${IMAGE_BASE}:latest" "docker://${IMAGE_BASE}:latest"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "ERROR: Failed to push manifest ${IMAGE_BASE}:latest after 5 attempts." >&2
+              exit 1
+            fi
+            sleep $((5 * attempt))
+          done
+        else
+          echo "Skipping :latest promotion for tag ${CI_COMMIT_TAG} (requires protected non-RC tag on ${CI_DEFAULT_BRANCH})."
+        fi
       else
         ./bin/hwsk-manifest-create --image "${IMAGE_BASE}" --sha "${CI_COMMIT_SHORT_SHA}" --ref "${CI_COMMIT_REF_SLUG}"
       fi
@@ -106,11 +126,12 @@ validate-scripts:
   script:
     - buildah --version
     - syft --version
-    - release-cli --version
+    - glab --version
     - hwsk-push-retry --help
     - hwsk-manifest-create --help
     - hwsk-promote-images --help
     - hwsk-bundle-upload --help
+    - hwsk-resolve-ref --help
 
 smoke-test-amd64:
   extends: .smoke-test-base
@@ -124,9 +145,10 @@ smoke-test-arm64:
 
 release-catalog:
   stage: release
+  interruptible: false
   tags:
     - $RUNNER_TAG_LINUX_AMD64_SMALL
-  image: $RELEASE_CLI_IMAGE
+  image: $GLAB_IMAGE
   needs:
     - validate-scripts
     - smoke-test-amd64
@@ -135,7 +157,23 @@ release-catalog:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]/
   script:
     - echo "Publishing CI Component Catalog release for ${CI_COMMIT_TAG}"
-  release:
-    name: "Release ${CI_COMMIT_TAG}"
-    tag_name: "$CI_COMMIT_TAG"
-    description: "HWSK CI Components Catalog Release ${CI_COMMIT_TAG}"
+    - |
+      BASE_RELEASE_VER="${CI_COMMIT_TAG%%-rc.*}"
+      if [ ! -s "./CHANGELOG.md" ]; then
+        echo "ERROR: Required ./CHANGELOG.md is missing or empty." >&2
+        exit 1
+      fi
+      awk -v ver="[${BASE_RELEASE_VER}]" '
+        index($0, "## " ver) == 1 { found=1; print; next }
+        found && (/^## \[/ || /^---$/) { exit }
+        found { print }
+      ' ./CHANGELOG.md > /tmp/release-notes.md
+      if [ -s "/tmp/release-notes.md" ]; then
+        RELEASE_DESC="/tmp/release-notes.md"
+      else
+        RELEASE_DESC="./CHANGELOG.md"
+      fi
+      glab auth login --hostname "${CI_SERVER_FQDN}" --job-token "${CI_JOB_TOKEN}"
+      glab release create "${CI_COMMIT_TAG}" \
+        --name "Release ${CI_COMMIT_TAG}" \
+        --notes-file "${RELEASE_DESC}"

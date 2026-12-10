@@ -40,41 +40,58 @@ INCLUDE_BUILDER=true
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-5}"
 BASE_DELAY="${BASE_DELAY:-5}"
 
+require_arg() {
+  if [[ $2 -lt 2 ]]; then
+    echo "ERROR: $1 requires an argument." >&2
+    show_help >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -i | --image)
+      require_arg "$1" "$#"
       IMAGE_BASE="$2"
       shift 2
       ;;
     -s | --sha)
+      require_arg "$1" "$#"
       SHORT_SHA="$2"
       shift 2
       ;;
     -t | --tag)
+      require_arg "$1" "$#"
       COMMIT_TAG="$2"
       shift 2
       ;;
     -d | --default-branch)
+      require_arg "$1" "$#"
       DEFAULT_BRANCH="$2"
       shift 2
       ;;
     -c | --commit-sha)
+      require_arg "$1" "$#"
       COMMIT_SHA="$2"
       shift 2
       ;;
     -p | --protected)
+      require_arg "$1" "$#"
       PROTECTED="$2"
       shift 2
       ;;
     --include-builder)
+      require_arg "$1" "$#"
       INCLUDE_BUILDER="$2"
       shift 2
       ;;
     --attempts)
+      require_arg "$1" "$#"
       MAX_ATTEMPTS="$2"
       shift 2
       ;;
     --delay)
+      require_arg "$1" "$#"
       BASE_DELAY="$2"
       shift 2
       ;;
