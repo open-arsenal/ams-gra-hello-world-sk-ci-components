@@ -10,22 +10,31 @@ spec:
       default: ["amd64", "arm64"]
     ci_tools_image:
       type: string
-      default: "$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v1.3.1"
-    builder_image_base:
-      type: string
-      default: "quay.io/almalinuxorg/almalinux:10.1-20260129"
-    runtime_image_base:
-      type: string
-      default: "quay.io/almalinuxorg/10-micro:10.1-20260129"
+      default: "$CI_REGISTRY/$HELLO_WORLD_SK_NAMESPACE/ci-components/hwsk-ci-tools:v2.0.1"
 ---
 
 default:
+  interruptible: true
   retry:
     max: 2
     when:
       - runner_system_failure
       - stuck_or_timeout_failure
       - api_failure
+
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^release\/v/
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_COMMIT_BRANCH !~ /^release\/v/
+      when: never
+    - if: $CI_COMMIT_BRANCH
 
 stages:
   - build-builder
@@ -40,12 +49,15 @@ stages:
 
 include:
   - template: Jobs/Container-Scanning.gitlab-ci.yml
+  - template: Jobs/Dependency-Scanning.latest.gitlab-ci.yml
   - template: Jobs/Secret-Detection.gitlab-ci.yml
   - template: Jobs/SAST-IaC.gitlab-ci.yml
   - template: Jobs/SAST.gitlab-ci.yml
 
 variables:
   AST_ENABLE_MR_PIPELINES: "true"
+  GITLAB_ADVANCED_SAST_ENABLED: "true"
+  DS_ENFORCE_NEW_ANALYZER: "true"
   # providing tags that can be overriden by project/group vars
   RUNNER_TAG_LINUX_AMD64_SMALL: "saas-linux-small-amd64"
   RUNNER_TAG_LINUX_AMD64_MEDIUM: "saas-linux-medium-amd64"
@@ -71,32 +83,147 @@ variables:
     - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
   script:
     - |
-      BASE_BUILDER_ARG=""
+      GITCONFIG_VOL_ARGS=()
+      cleanup_gitconfig() {
+        rm -f /tmp/hwsk-gitconfig
+      }
+      trap cleanup_gitconfig EXIT
+      if [ -n "${CI_JOB_TOKEN:-}" ] && [ -n "${CI_SERVER_FQDN:-}" ] && [ -n "${HELLO_WORLD_SK_NAMESPACE:-}" ]; then
+        GIT_AUTH_B64=$(printf 'gitlab-ci-token:%s' "${CI_JOB_TOKEN}" | base64 | tr -d '\n')
+        install -m 0600 /dev/null /tmp/hwsk-gitconfig
+        case "${CI_SERVER_FQDN,,}" in
+          gitlab.com | gitlab.com:443)
+            printf '[http "https://%s/%s/"]\n  extraHeader = Authorization: Basic %s\n' \
+              "${CI_SERVER_FQDN}" "${HELLO_WORLD_SK_NAMESPACE}" "${GIT_AUTH_B64}" > /tmp/hwsk-gitconfig
+            ;;
+          *)
+            printf '[http "https://%s/"]\n  extraHeader = Authorization: Basic %s\n' \
+              "${CI_SERVER_FQDN}" "${GIT_AUTH_B64}" > /tmp/hwsk-gitconfig
+            ;;
+        esac
+        GITCONFIG_VOL_ARGS=(-v "/tmp/hwsk-gitconfig:/etc/gitconfig:ro")
+      fi
+
+      COMMON_BUILD_ARGS=()
+      if [ -n "${CI_SERVER_FQDN:-}" ]; then
+        COMMON_BUILD_ARGS+=(--build-arg "CI_SERVER_FQDN=${CI_SERVER_FQDN}")
+      fi
+      if [ -n "${HELLO_WORLD_SK_NAMESPACE:-}" ]; then
+        COMMON_BUILD_ARGS+=(--build-arg "HELLO_WORLD_SK_NAMESPACE=${HELLO_WORLD_SK_NAMESPACE}")
+      fi
+      if [ -n "${OPEN_ARSENAL_NAMESPACE:-}" ]; then
+        COMMON_BUILD_ARGS+=(--build-arg "OPEN_ARSENAL_NAMESPACE=${OPEN_ARSENAL_NAMESPACE}")
+      fi
+
+      EXTRA_ARGS=()
+      if [ -f .hwsk-builder-args ]; then
+        mapfile -t EXTRA_ARGS < .hwsk-builder-args
+      elif [ -n "${BUILDER_EXTRA_BUILD_ARGS:-}" ]; then
+        read -r -a EXTRA_ARGS <<< "${BUILDER_EXTRA_BUILD_ARGS}"
+      fi
+
+      DEV_BASE_ARGS=()
+      DEV_BASE_HASH=""
+      DEV_BASE_TAG=""
+      HAS_DEV_CACHE=0
+      if grep -qE '^FROM .* AS dev([[:space:]]|$)' Containerfile && grep -qE '^ARG DEV_BASE_IMAGE(=|[[:space:]]|$)' Containerfile; then
+        HAS_DEV_CACHE=1
+        DEV_BASE_HASH=$(
+          (
+            awk '/^FROM .* AS (deps|builder-base|builder)([[:space:]]|$)/{exit} !/^ARG (ALMA_)?RUNTIME_IMAGE=/ {print}' Containerfile
+            while IFS= read -r -d '' f; do
+              [ -f "$f" ] || continue
+              printf '=== %s ===\n' "$f"
+              cat "$f"
+            done < <(git ls-files -z -- 'rust-toolchain.toml')
+          ) | sha256sum | cut -c1-16
+        )
+        DEV_BASE_TAG="${CI_REGISTRY_IMAGE}/builder:dev-${DEV_BASE_HASH}-${ARCH}"
+      fi
+
+      BASE_BUILDER_ARGS=()
       if grep -qE '^FROM .* AS deps([[:space:]]|$)' Containerfile; then
-        BUILDER_BASE_HASH=$( (printf '%s\n' "$[[ inputs.builder_image_base ]]"; awk '/^FROM .* AS (builder-base|builder)([[:space:]]|$)/{exit} !/^ARG (ALMA_)?RUNTIME_IMAGE=/ {print}' Containerfile 2>/dev/null || true; cat rust-toolchain.toml Cargo.lock Cargo.toml */Cargo.toml */*/Cargo.toml vcpkg.json 2>/dev/null || true) | sha256sum | cut -c1-16 )
+        BUILDER_BASE_HASH=$(
+          (
+            printf '%s\n' "${DEV_BASE_HASH}"
+            printf '%s\n' "${EXTRA_ARGS[@]}"
+            awk '/^FROM .* AS (builder-base|builder)([[:space:]]|$)/{exit} !/^ARG (ALMA_)?RUNTIME_IMAGE=/ {print}' Containerfile
+            while IFS= read -r -d '' f; do
+              [ -f "$f" ] || continue
+              printf '=== %s ===\n' "$f"
+              cat "$f"
+            done < <(git ls-files -z -- 'rust-toolchain.toml' '.cargo/config.toml' ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock' ':(glob)**/vcpkg.json' ':(glob)**/vcpkg-configuration.json')
+          ) | sha256sum | cut -c1-16
+        )
         BUILDER_BASE_TAG="${CI_REGISTRY_IMAGE}/builder:base-${BUILDER_BASE_HASH}-${ARCH}"
         echo "Computed builder dependency hash: ${BUILDER_BASE_HASH} (arch: ${ARCH})"
         if buildah pull "${BUILDER_BASE_TAG}"; then
           echo "Found pre-built builder base image: ${BUILDER_BASE_TAG}. Using as builder base."
         else
           echo "No pre-built builder base found for hash ${BUILDER_BASE_HASH}. Compiling base dependencies..."
-          buildah bud --layers \
+          if [ "${HAS_DEV_CACHE}" -eq 1 ]; then
+            echo "Computed dev base hash: ${DEV_BASE_HASH} (arch: ${ARCH})"
+            if buildah pull "${DEV_BASE_TAG}"; then
+              echo "Found pre-built dev base image: ${DEV_BASE_TAG}."
+            else
+              echo "No pre-built dev base found for hash ${DEV_BASE_HASH}. Building dev stage..."
+              buildah bud \
+                --omit-history \
+                --target dev \
+                "${COMMON_BUILD_ARGS[@]}" \
+                "${GITCONFIG_VOL_ARGS[@]}" \
+                -t "${DEV_BASE_TAG}" \
+                -f Containerfile .
+              hwsk-push-retry --image "${DEV_BASE_TAG}"
+            fi
+            DEV_BASE_ARGS=(--build-arg "DEV_BASE_IMAGE=${DEV_BASE_TAG}")
+          fi
+          DEPS_BUILD_ARGS=()
+          if git ls-files -- ':(glob)**/vcpkg.json' | grep -q .; then
+            VCPKG_SOURCES="clear;http,${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/vcpkg-cache/1/{sha}.zip,readwrite,Authorization: Bearer ${CI_JOB_TOKEN}"
+            DEPS_BUILD_ARGS+=(--build-arg "VCPKG_BINARY_SOURCES=${VCPKG_SOURCES}")
+          fi
+          buildah bud \
+            --omit-history \
             --target deps \
-            --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]" \
+            "${COMMON_BUILD_ARGS[@]}" \
+            "${DEV_BASE_ARGS[@]}" \
+            "${DEPS_BUILD_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}" \
+            "${GITCONFIG_VOL_ARGS[@]}" \
             -t "${BUILDER_BASE_TAG}" \
             -f Containerfile .
           hwsk-push-retry --image "${BUILDER_BASE_TAG}"
         fi
-        BASE_BUILDER_ARG="--build-arg BASE_BUILDER_IMAGE=${BUILDER_BASE_TAG}"
-      else
-        buildah pull --retry 5 --retry-delay 5s "${EXTRA_TAG}" || true
+        BASE_BUILDER_ARGS=(--build-arg "BASE_BUILDER_IMAGE=${BUILDER_BASE_TAG}")
+      elif [ "${HAS_DEV_CACHE}" -eq 1 ]; then
+        echo "Computed dev base hash: ${DEV_BASE_HASH} (arch: ${ARCH})"
+        if buildah pull "${DEV_BASE_TAG}"; then
+          echo "Found pre-built dev base image: ${DEV_BASE_TAG}."
+        else
+          echo "No pre-built dev base found for hash ${DEV_BASE_HASH}. Building dev stage..."
+          buildah bud \
+            --omit-history \
+            --target dev \
+            "${COMMON_BUILD_ARGS[@]}" \
+            "${GITCONFIG_VOL_ARGS[@]}" \
+            -t "${DEV_BASE_TAG}" \
+            -f Containerfile .
+          hwsk-push-retry --image "${DEV_BASE_TAG}"
+        fi
+        DEV_BASE_ARGS=(--build-arg "DEV_BASE_IMAGE=${DEV_BASE_TAG}")
       fi
-    - >-
-      buildah bud --layers
-      ${BASE_BUILDER_ARG}
-      --target builder
-      --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]"
-      -t "${BUILDER_IMAGE_SHA}" -f Containerfile .
+
+      buildah bud \
+        --target builder \
+        "${COMMON_BUILD_ARGS[@]}" \
+        "${DEV_BASE_ARGS[@]}" \
+        "${BASE_BUILDER_ARGS[@]}" \
+        "${EXTRA_ARGS[@]}" \
+        "${GITCONFIG_VOL_ARGS[@]}" \
+        -t "${BUILDER_IMAGE_SHA}" \
+        -f Containerfile .
+      cleanup_gitconfig
     - hwsk-push-retry --image "${BUILDER_IMAGE_SHA}"
     - buildah tag "${BUILDER_IMAGE_SHA}" "${EXTRA_TAG}"
     - hwsk-push-retry --image "${EXTRA_TAG}"
@@ -123,6 +250,9 @@ build-builder-arm64:
     - if: $CI_COMMIT_TAG
       when: never
     - when: on_success
+  variables:
+    CARGO_TARGET_DIR: "/build/target"
+    BUILD_DIR: "/build/build"
   script:
     - make gate
 
@@ -153,6 +283,7 @@ validate-arm64:
     - when: on_success
   variables:
     IMAGE_SHA: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}-${ARCH}"
+    EXTRA_TAG: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_SLUG}-${ARCH}"
     BUILDER_PREFIX: "${CI_REGISTRY_IMAGE}/"
     BUILDER_TAG: ":${CI_COMMIT_SHORT_SHA}-${ARCH}"
   before_script:
@@ -161,16 +292,22 @@ validate-arm64:
   script:
     - >-
       buildah bud --layers --format docker
-      --build-arg BUILD_IMAGE="$[[ inputs.builder_image_base ]]"
-      --build-arg RUNTIME_IMAGE="$[[ inputs.runtime_image_base ]]"
       --build-arg BUILDER_PREFIX="${BUILDER_PREFIX}"
       --build-arg BUILDER_TAG="${BUILDER_TAG}"
       -t "${IMAGE_SHA}" -f Containerfile .
     - hwsk-push-retry --image "${IMAGE_SHA}"
+    - buildah tag "${IMAGE_SHA}" "${EXTRA_TAG}"
+    - hwsk-push-retry --image "${EXTRA_TAG}"
+  after_script:
     - |
-      EXTRA_TAG="${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_SLUG}-${ARCH}"
-      buildah tag "${IMAGE_SHA}" "${EXTRA_TAG}"
-      hwsk-push-retry --image "${EXTRA_TAG}"
+      : > hwsk-resolved.env
+      if [ -n "${LA_CAL_HARNESS_TAG:-}" ]; then
+        RESOLVED_TAG=$(hwsk-resolve-ref --dep-version "${LA_CAL_HARNESS_TAG}" --mode slug)
+        printf 'LA_CAL_HARNESS_TAG=%s\n' "${RESOLVED_TAG}" > hwsk-resolved.env
+      fi
+  artifacts:
+    reports:
+      dotenv: hwsk-resolved.env
 
 build-runtime-amd64:
   extends: .build-runtime-base
@@ -212,12 +349,19 @@ container_scanning_amd64:
     - job: build-runtime-amd64
   variables:
     CS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}-amd64"
+    CI_GITLAB_FIPS_MODE: "false"
+    FIPS_MODE: "false"
+  script:
+    - gtcs scan
+    - test -f gl-container-scanning-report.json
   rules:
     - if: $CI_COMMIT_TAG
       when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_BRANCH =~ /^feat\//
+    - if: $CI_COMMIT_BRANCH =~ /^fix\//
+    - if: $CI_COMMIT_BRANCH =~ /^release\//
 
 container_scanning_arm64:
   extends: container_scanning
@@ -228,12 +372,35 @@ container_scanning_arm64:
     - job: build-runtime-arm64
   variables:
     CS_IMAGE: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA}-arm64"
+    CI_GITLAB_FIPS_MODE: "false"
+    FIPS_MODE: "false"
+  script:
+    - gtcs scan
+    - test -f gl-container-scanning-report.json
   rules:
     - if: $CI_COMMIT_TAG
       when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_BRANCH =~ /^feat\//
+    - if: $CI_COMMIT_BRANCH =~ /^fix\//
+    - if: $CI_COMMIT_BRANCH =~ /^release\//
+
+dependency-scanning:
+  stage: security
+  needs: []
+
+kics-iac-sast:
+  stage: security
+  needs: []
+
+semgrep-sast:
+  stage: security
+  needs: []
+
+gitlab-advanced-sast:
+  stage: security
+  needs: []
 
 secret_detection:
   stage: security
@@ -243,6 +410,43 @@ secret_detection:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_BRANCH =~ /^feat\//
+    - if: $CI_COMMIT_BRANCH =~ /^fix\//
+    - if: $CI_COMMIT_BRANCH =~ /^release\//
+  needs: []
+
+gitlab-advanced-sast-ext:
+  extends: .sast-analyzer
+  stage: security
+  image:
+    name: "$SAST_ANALYZER_IMAGE"
+  variables:
+    SAST_ANALYZER_IMAGE_TAG: "0"
+    SAST_ANALYZER_IMAGE: "$SECURE_ANALYZERS_PREFIX/gitlab-advanced-sast-ext:$SAST_ANALYZER_IMAGE_TAG$SAST_IMAGE_SUFFIX"
+    SEARCH_MAX_DEPTH: 20
+    GITLAB_ADVANCED_SAST_EXT_STORE: "$CI_PROJECT_DIR/.sat-store"
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      exists:
+        - Cargo.toml
+        - "**/Cargo.toml"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      exists:
+        - Cargo.toml
+        - "**/Cargo.toml"
+    - if: $CI_COMMIT_BRANCH =~ /^feat\//
+      exists:
+        - Cargo.toml
+        - "**/Cargo.toml"
+    - if: $CI_COMMIT_BRANCH =~ /^fix\//
+      exists:
+        - Cargo.toml
+        - "**/Cargo.toml"
+    - if: $CI_COMMIT_BRANCH =~ /^release\//
+      exists:
+        - Cargo.toml
+        - "**/Cargo.toml"
   needs: []
 
 # ── 6. Manifest (Assembled only after test & security pass) ───────────────────
@@ -278,6 +482,22 @@ manifest-runtime:
       optional: true
     - job: container_scanning_arm64
       optional: true
+    - job: dependency-scanning
+      optional: true
+    - job: secret_detection
+      optional: true
+    - job: kics-iac-sast
+      optional: true
+    - job: semgrep-sast
+      optional: true
+    - job: gitlab-advanced-sast
+      optional: true
+    - job: gitlab-advanced-sast-ext
+      optional: true
+    - job: test-harness-amd64
+      optional: true
+    - job: test-harness-arm64
+      optional: true
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -291,6 +511,7 @@ manifest-runtime:
 
 promote-images:
   stage: promote
+  interruptible: false
   tags:
     - $RUNNER_TAG_LINUX_AMD64_MEDIUM
   image: $[[ inputs.ci_tools_image ]]
@@ -318,6 +539,7 @@ promote-images:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH =~ /^release\/v/
     - if: $CI_COMMIT_TAG =~ /^v[0-9]/
   variables:
     SYFT_REGISTRY_AUTH_AUTHORITY: "${CI_REGISTRY}"
@@ -335,6 +557,10 @@ promote-images:
     paths:
       - "sbom-runtime-${ARCH}.cdx.json"
       - "sbom-builder-${ARCH}.cdx.json"
+    reports:
+      cyclonedx:
+        - "sbom-runtime-${ARCH}.cdx.json"
+        - "sbom-builder-${ARCH}.cdx.json"
     expire_in: 90 days
 
 sbom-amd64:
@@ -354,10 +580,12 @@ sbom-arm64:
   image: $[[ inputs.ci_tools_image ]]
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]/
+    - if: $CI_COMMIT_BRANCH =~ /^release\/v/
   before_script:
     - buildah login -u "${CI_REGISTRY_USER}" -p "${CI_REGISTRY_PASSWORD}" "${CI_REGISTRY}"
     - |
-      for img_ref in "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}" "${CI_REGISTRY_IMAGE}/builder:${CI_COMMIT_TAG}"; do
+      BUNDLE_TAG="${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}"
+      for img_ref in "${CI_REGISTRY_IMAGE}:${BUNDLE_TAG}" "${CI_REGISTRY_IMAGE}/builder:${BUNDLE_TAG}"; do
         for attempt in 1 2 3 4 5; do
           echo "Pulling ${img_ref} for ${ARCH} (attempt ${attempt}/5)..."
           if buildah pull --arch="${ARCH}" --retry 5 --retry-delay 5s "${img_ref}"; then
@@ -376,55 +604,76 @@ bundle-runtime-amd64:
   tags:
     - $RUNNER_TAG_LINUX_AMD64_MEDIUM
   needs:
-    - sbom-amd64
-    - promote-images
+    - job: sbom-amd64
+    - job: manifest-runtime
+      optional: true
+    - job: manifest-builder
+      optional: true
+    - job: promote-images
+      optional: true
   variables:
     ARCH: amd64
     VARIANT: runtime
   script:
-    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant runtime --image "$CI_REGISTRY_IMAGE" --artifacts "$[[ inputs.publish_artifacts ]]"
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}" --arch "$ARCH" --variant runtime --image "$CI_REGISTRY_IMAGE" --artifacts "$[[ inputs.publish_artifacts ]]"
 
 bundle-runtime-arm64:
   extends: .bundle-base
   tags:
     - $RUNNER_TAG_LINUX_ARM64_MEDIUM
   needs:
-    - sbom-arm64
-    - promote-images
+    - job: sbom-arm64
+    - job: manifest-runtime
+      optional: true
+    - job: manifest-builder
+      optional: true
+    - job: promote-images
+      optional: true
   variables:
     ARCH: arm64
     VARIANT: runtime
   script:
-    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant runtime --image "$CI_REGISTRY_IMAGE" --artifacts "$[[ inputs.publish_artifacts ]]"
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}" --arch "$ARCH" --variant runtime --image "$CI_REGISTRY_IMAGE" --artifacts "$[[ inputs.publish_artifacts ]]"
 
 bundle-devkit-amd64:
   extends: .bundle-base
   tags:
     - $RUNNER_TAG_LINUX_AMD64_MEDIUM
   needs:
-    - sbom-amd64
-    - promote-images
+    - job: sbom-amd64
+    - job: manifest-runtime
+      optional: true
+    - job: manifest-builder
+      optional: true
+    - job: promote-images
+      optional: true
   variables:
     ARCH: amd64
     VARIANT: devkit
   script:
-    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant devkit --image "$CI_REGISTRY_IMAGE"
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}" --arch "$ARCH" --variant devkit --image "$CI_REGISTRY_IMAGE"
 
 bundle-devkit-arm64:
   extends: .bundle-base
   tags:
     - $RUNNER_TAG_LINUX_ARM64_MEDIUM
   needs:
-    - sbom-arm64
-    - promote-images
+    - job: sbom-arm64
+    - job: manifest-runtime
+      optional: true
+    - job: manifest-builder
+      optional: true
+    - job: promote-images
+      optional: true
   variables:
     ARCH: arm64
     VARIANT: devkit
   script:
-    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "$CI_COMMIT_TAG" --arch "$ARCH" --variant devkit --image "$CI_REGISTRY_IMAGE"
+    - hwsk-bundle-upload --project "$[[ inputs.project_name ]]" --tag "${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}" --arch "$ARCH" --variant devkit --image "$CI_REGISTRY_IMAGE"
 
 release:
   stage: release
+  interruptible: false
   tags:
     - $RUNNER_TAG_LINUX_AMD64_MEDIUM
   image: $[[ inputs.ci_tools_image ]]
@@ -441,9 +690,31 @@ release:
   script:
     - echo "Creating GitLab Release for ${CI_COMMIT_TAG}..."
     - |
-      release-cli create --name "Release ${CI_COMMIT_TAG}" --tag-name "${CI_COMMIT_TAG}" \
-        --description "Release ${CI_COMMIT_TAG} for $[[ inputs.project_name ]]" \
-        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-amd64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-amd64.tar.gz\"}" \
-        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-arm64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-arm64.tar.gz\"}" \
-        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-amd64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-amd64.tar.gz\"}" \
-        --assets-link "{\"name\":\"$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-arm64.tar.gz\",\"url\":\"${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}/$[[ inputs.project_name ]]-${CI_COMMIT_TAG}-devkit-arm64.tar.gz\"}"
+      BASE_RELEASE_VER="${CI_COMMIT_TAG%%-rc.*}"
+      if [ ! -s "./CHANGELOG.md" ]; then
+        echo "ERROR: Required ./CHANGELOG.md is missing or empty." >&2
+        exit 1
+      fi
+      awk -v ver="[${BASE_RELEASE_VER}]" '
+        index($0, "## " ver) == 1 { found=1; print; next }
+        found && (/^## \[/ || /^---$/) { exit }
+        found { print }
+      ' ./CHANGELOG.md > /tmp/release-notes.md
+      if [ ! -s "/tmp/release-notes.md" ]; then
+        echo "ERROR: Required section ## [${BASE_RELEASE_VER}] not found in ./CHANGELOG.md." >&2
+        exit 1
+      fi
+      ASSETS_JSON=$(jq -cn \
+        --arg base "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/$[[ inputs.project_name ]]/${CI_COMMIT_TAG}" \
+        --arg pfx "$[[ inputs.project_name ]]-${CI_COMMIT_TAG}" \
+        '[
+          {name: ($pfx + "-amd64.tar.gz"), url: ($base + "/" + $pfx + "-amd64.tar.gz")},
+          {name: ($pfx + "-arm64.tar.gz"), url: ($base + "/" + $pfx + "-arm64.tar.gz")},
+          {name: ($pfx + "-devkit-amd64.tar.gz"), url: ($base + "/" + $pfx + "-devkit-amd64.tar.gz")},
+          {name: ($pfx + "-devkit-arm64.tar.gz"), url: ($base + "/" + $pfx + "-devkit-arm64.tar.gz")}
+        ]')
+      glab auth login --hostname "${CI_SERVER_FQDN}" --job-token "${CI_JOB_TOKEN}"
+      glab release create "${CI_COMMIT_TAG}" \
+        --name "Release ${CI_COMMIT_TAG}" \
+        --notes-file "/tmp/release-notes.md" \
+        --assets-links="${ASSETS_JSON}"
